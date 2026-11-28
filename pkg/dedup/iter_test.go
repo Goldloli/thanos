@@ -171,7 +171,7 @@ var expectedRealSeriesWithStaleMarkerDeduplicatedForRate = []sample{
 	{t: 1587692932139, f: 501670}, {t: 1587692947139, f: 501857}, {t: 1587692962139, f: 502110}, {t: 1587692977155, f: 502287}, {t: 1587692992139, f: 502569}, {t: 1587693007139, f: 502749}, {t: 1587693022139, f: 502938}, {t: 1587693037139, f: 503197}, {t: 1587693052139, f: 503435}, {t: 1587693067139, f: 503637}, {t: 1587693082139, f: 503880}, {t: 1587693097139, f: 504034},
 	{t: 1587693112139, f: 504186}, {t: 1587693127139, f: 504369}, {t: 1587693142139, f: 504597}, {t: 1587693157139, f: 504748}, {t: 1587693172139, f: 505063}, {t: 1587693187139, f: 505251}, {t: 1587693202139, f: 505443}, {t: 1587693217139, f: 505642}, {t: 1587693232139, f: 505943}, {t: 1587693247155, f: 506095}, {t: 1587693262139, f: 506316}, {t: 1587693277139, f: 506531},
 	{t: 1587693292139, f: 506807}, {t: 1587693307139, f: 507017}, {t: 1587693322139, f: 507293}, {t: 1587693337139, f: 507537}, {t: 1587693352139, f: 507788}, {t: 1587693367139, f: 507998}, {t: 1587693382139, f: 508317}, {t: 1587693397139, f: 508577}, {t: 1587693412139, f: 508777}, {t: 1587693427139, f: 508989}, {t: 1587693442163, f: 509281}, {t: 1587693457139, f: 509484},
-	{t: 1587693472139, f: 509720}, {t: 1587693487139, f: 509979}, {t: 1587693502139, f: 510189}, {t: 1587693517139, f: 510505}, {t: 1587693532139, f: 510661}, {t: 1587693547139, f: 510866}, {t: 1587693562139, f: 511131}, {t: 1587693577139, f: 511321}, {t: 1587693592139, f: 511495},
+	{t: 1587693472139, f: 509720}, {t: 1587693487139, f: 509979}, {t: 1587693502139, f: 510189}, {t: 1587693517139, f: 510505}, {t: 1587693532139, f: 510661}, {t: 1587693547139, f: 510866}, {t: 1587693562139, f: 511131}, {t: 1587693575791, f: 511303}, {t: 1587693577139, f: 511321}, {t: 1587693590791, f: 511500}, {t: 1587693592139, f: 511500},
 }
 
 type chunkedSeries struct {
@@ -346,7 +346,10 @@ func TestDedupSeriesSet_XFunctions(t *testing.T) {
 			},
 		},
 	}
-	expected := []sample{{t: 10000, f: 8}, {t: 20000, f: 9}, {t: 45001, f: 9}, {t: 55001, f: 10}, {t: 65001, f: 11}, {t: 90000, f: 14}, {t: 100000, f: 15}}
+	// Once replica B stops providing samples, replica A's samples inside the
+	// penalty window (70000, 80000) must still be returned; the penalty only
+	// keeps the interleaved frequency low while both replicas provide samples.
+	expected := []sample{{t: 10000, f: 8}, {t: 20000, f: 9}, {t: 45001, f: 9}, {t: 55001, f: 10}, {t: 65001, f: 11}, {t: 70000, f: 12}, {t: 80000, f: 13}, {t: 90000, f: 14}, {t: 100000, f: 15}}
 
 	// Get the expected result using "rate" (known-working counter function).
 	rateSet := NewSeriesSet(&mockedSeriesSet{series: input}, "rate", AlgorithmPenalty)
@@ -374,6 +377,128 @@ func TestDedupSeriesSet_XFunctions(t *testing.T) {
 			testutil.Equals(t, expected, res)
 		})
 	}
+}
+
+func TestDedupSeriesSet_KeepsAllSamplesWhenAReplicaEnds(t *testing.T) {
+	// Regression test for https://github.com/thanos-io/thanos/issues/9168.
+	//
+	// The penalty seeks in dedupSeriesIterator.Next() only serve to keep the
+	// interleaved sample frequency low while both replicas provide samples.
+	// When a replica's stream ends, the surviving replica's samples that the
+	// penalty seek skipped over must still be returned, otherwise the
+	// deduplicated result silently drops samples that exist in both replicas.
+	//
+	// Deltas are 100000 (above the initial penalty of 5000) and the earlier
+	// replica wins every step while both streams advance.
+	for _, tcase := range []struct {
+		name     string
+		f        string
+		input    []series
+		expected []sample
+	}{
+		{
+			name: "second replica ends, first one survives",
+			f:    "",
+			input: []series{
+				{
+					lset:    labels.FromStrings("a", "1"),
+					samples: []sample{{t: 100000, f: 1}, {t: 200000, f: 1}, {t: 300000, f: 1}, {t: 400000, f: 1}, {t: 500000, f: 1}, {t: 600000, f: 1}},
+				}, {
+					lset:    labels.FromStrings("a", "1"),
+					samples: []sample{{t: 99900, f: 2}, {t: 199900, f: 2}, {t: 299900, f: 2}},
+				},
+			},
+			expected: []sample{{t: 99900, f: 2}, {t: 199900, f: 2}, {t: 299900, f: 2}, {t: 300000, f: 1}, {t: 400000, f: 1}, {t: 500000, f: 1}, {t: 600000, f: 1}},
+		},
+		{
+			name: "first replica ends, second one survives",
+			f:    "",
+			input: []series{
+				{
+					lset:    labels.FromStrings("a", "1"),
+					samples: []sample{{t: 99900, f: 1}, {t: 199900, f: 1}, {t: 299900, f: 1}},
+				}, {
+					lset:    labels.FromStrings("a", "1"),
+					samples: []sample{{t: 100000, f: 2}, {t: 200000, f: 2}, {t: 300000, f: 2}, {t: 400000, f: 2}, {t: 500000, f: 2}, {t: 600000, f: 2}},
+				},
+			},
+			expected: []sample{{t: 99900, f: 1}, {t: 199900, f: 1}, {t: 299900, f: 1}, {t: 300000, f: 2}, {t: 400000, f: 2}, {t: 500000, f: 2}, {t: 600000, f: 2}},
+		},
+		{
+			// The surviving replica restarted before the boundary, so the first
+			// recovered sample must be adjusted to continue the counter.
+			name: "counter adjustment continues across the boundary",
+			f:    "rate",
+			input: []series{
+				{
+					lset:    labels.FromStrings("a", "1"),
+					samples: []sample{{t: 100000, f: 10}, {t: 200000, f: 220}, {t: 300000, f: 5}, {t: 400000, f: 15}, {t: 500000, f: 25}, {t: 600000, f: 35}},
+				}, {
+					lset:    labels.FromStrings("a", "1"),
+					samples: []sample{{t: 99900, f: 10}, {t: 199900, f: 210}, {t: 299900, f: 220}},
+				},
+			},
+			expected: []sample{{t: 99900, f: 10}, {t: 199900, f: 210}, {t: 299900, f: 220}, {t: 300000, f: 220}, {t: 400000, f: 230}, {t: 500000, f: 240}, {t: 600000, f: 250}},
+		},
+		{
+			name: "three replicas end one after another",
+			f:    "",
+			input: []series{
+				{
+					lset:    labels.FromStrings("a", "1"),
+					samples: []sample{{t: 100000, f: 1}, {t: 200000, f: 1}},
+				}, {
+					lset:    labels.FromStrings("a", "1"),
+					samples: []sample{{t: 100000, f: 2}, {t: 200000, f: 2}, {t: 300000, f: 2}, {t: 400000, f: 2}},
+				}, {
+					lset:    labels.FromStrings("a", "1"),
+					samples: []sample{{t: 100000, f: 3}, {t: 200000, f: 3}, {t: 300000, f: 3}, {t: 400000, f: 3}, {t: 500000, f: 3}, {t: 600000, f: 3}},
+				},
+			},
+			expected: []sample{{t: 100000, f: 1}, {t: 200000, f: 1}, {t: 300000, f: 2}, {t: 400000, f: 2}, {t: 500000, f: 3}, {t: 600000, f: 3}},
+		},
+	} {
+		t.Run(tcase.name, func(t *testing.T) {
+			dedupSet := NewSeriesSet(&mockedSeriesSet{series: tcase.input}, tcase.f, AlgorithmPenalty)
+			var ats []storage.Series
+			for dedupSet.Next() {
+				ats = append(ats, dedupSet.At())
+			}
+			testutil.Ok(t, dedupSet.Err())
+			testutil.Equals(t, 1, len(ats))
+
+			res := expandSeries(t, ats[0].Iterator(nil))
+			testutil.Equals(t, tcase.expected, res)
+		})
+	}
+}
+
+// TestDedupSeriesSet_SeekOverReplicaBoundary checks that seeking across the
+// point where a replica's stream ends also keeps the surviving replica's
+// samples (the boundary is crossed by the Seek implementation via Next()).
+func TestDedupSeriesSet_SeekOverReplicaBoundary(t *testing.T) {
+	input := []series{
+		{
+			lset:    labels.FromStrings("a", "1"),
+			samples: []sample{{t: 100000, f: 1}, {t: 200000, f: 1}, {t: 300000, f: 1}, {t: 400000, f: 1}, {t: 500000, f: 1}, {t: 600000, f: 1}},
+		}, {
+			lset:    labels.FromStrings("a", "1"),
+			samples: []sample{{t: 99900, f: 2}, {t: 199900, f: 2}, {t: 299900, f: 2}},
+		},
+	}
+
+	dedupSet := NewSeriesSet(&mockedSeriesSet{series: input}, "", AlgorithmPenalty)
+	require.True(t, dedupSet.Next())
+	s := dedupSet.At()
+
+	it := s.Iterator(nil)
+	require.Equal(t, chunkenc.ValFloat, it.Seek(400000))
+	ts, v := it.At()
+	require.Equal(t, int64(400000), ts)
+	require.Equal(t, 1.0, v)
+
+	res := expandSeries(t, it)
+	testutil.Equals(t, []sample{{t: 500000, f: 1}, {t: 600000, f: 1}}, res)
 }
 
 func TestDedupSeriesSet(t *testing.T) {
@@ -540,7 +665,7 @@ func TestDedupSeriesSet(t *testing.T) {
 			exp: []series{
 				{
 					lset:    labels.FromStrings("a", "1"),
-					samples: []sample{{t: 10000, f: 8}, {t: 20000, f: 9}, {t: 45001, f: 9}, {t: 55001, f: 10}, {t: 65001, f: 11}, {t: 90000, f: 14}, {t: 100000, f: 15}},
+					samples: []sample{{t: 10000, f: 8}, {t: 20000, f: 9}, {t: 45001, f: 9}, {t: 55001, f: 10}, {t: 65001, f: 11}, {t: 70000, f: 12}, {t: 80000, f: 13}, {t: 90000, f: 14}, {t: 100000, f: 15}},
 				},
 			},
 		},
@@ -564,7 +689,7 @@ func TestDedupSeriesSet(t *testing.T) {
 			exp: []series{
 				{
 					lset:    labels.FromStrings("a", "1"),
-					samples: []sample{{t: 10000, f: 8}, {t: 20000, f: 9}, {t: 45001, f: 8.5}, {t: 55001, f: 9.5}, {t: 65001, f: 10.5}, {t: 90000, f: 14}, {t: 100000, f: 15}},
+					samples: []sample{{t: 10000, f: 8}, {t: 20000, f: 9}, {t: 45001, f: 8.5}, {t: 55001, f: 9.5}, {t: 65001, f: 10.5}, {t: 70000, f: 12}, {t: 80000, f: 13}, {t: 90000, f: 14}, {t: 100000, f: 15}},
 				},
 			},
 		},

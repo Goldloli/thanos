@@ -199,24 +199,47 @@ func (s *dedupSeries) Labels() labels.Labels {
 }
 
 func (s *dedupSeries) Iterator(_ chunkenc.Iterator) chunkenc.Iterator {
-	var it adjustableSeriesIterator
-	if s.isCounter {
-		it = &counterErrAdjustSeriesIterator{Iterator: s.replicas[0].Iterator(nil)}
-	} else {
-		it = noopAdjustableSeriesIterator{Iterator: s.replicas[0].Iterator(nil)}
-	}
+	a, rewindA := s.newAdjustableSeriesIterator(s.replicas[0])
 
+	var dedupIt chunkenc.Iterator
 	for _, o := range s.replicas[1:] {
-		var replicaIter adjustableSeriesIterator
-		if s.isCounter {
-			replicaIter = &counterErrAdjustSeriesIterator{Iterator: o.Iterator(nil)}
-		} else {
-			replicaIter = noopAdjustableSeriesIterator{Iterator: o.Iterator(nil)}
-		}
-		it = newDedupSeriesIterator(it, replicaIter)
-	}
+		b, rewindB := s.newAdjustableSeriesIterator(o)
+		merged := newRewindableSeriesIterator(a, b, rewindA, rewindB)
+		dedupIt = merged
 
-	return it
+		// The merged stream can itself be rewound by rebuilding it over freshly
+		// rewound inputs; the state of the leaf iterators (e.g. accumulated
+		// counter error adjustments) survives inside their rewind functions.
+		prevRewindA, prevRewindB := rewindA, rewindB
+		a, rewindA = merged, func() adjustableSeriesIterator {
+			return newRewindableSeriesIterator(prevRewindA(), prevRewindB(), prevRewindA, prevRewindB)
+		}
+	}
+	if dedupIt == nil {
+		// No other replica to deduplicate against.
+		return a
+	}
+	return dedupIt
+}
+
+// newAdjustableSeriesIterator returns an adjustable iterator over the given
+// replica series and a rewind function that replaces the underlying iterator
+// with a fresh one over the same series while keeping the accumulated state
+// (counter error adjustments), so samples skipped by a penalty seek can be
+// recovered when the other replica's stream ends.
+func (s *dedupSeries) newAdjustableSeriesIterator(replica storage.Series) (adjustableSeriesIterator, func() adjustableSeriesIterator) {
+	if s.isCounter {
+		it := &counterErrAdjustSeriesIterator{Iterator: replica.Iterator(nil)}
+		return it, func() adjustableSeriesIterator {
+			// Keep the accumulated error adjustment; replace the underlying iterator only.
+			it.Iterator = replica.Iterator(nil)
+			return it
+		}
+	}
+	it := noopAdjustableSeriesIterator{Iterator: replica.Iterator(nil)}
+	return it, func() adjustableSeriesIterator {
+		return noopAdjustableSeriesIterator{Iterator: replica.Iterator(nil)}
+	}
 }
 
 // adjustableSeriesIterator iterates over the data of a time series and allows to adjust current value based on
@@ -288,12 +311,29 @@ type dedupSeriesIterator struct {
 
 	penA, penB int64
 	useA       bool
+
+	// rewindA and rewindB, when non-nil, return a fresh iterator over the same
+	// underlying series as a and b respectively, carrying over any state that
+	// must survive the replacement (e.g. accumulated counter error adjustments).
+	// They are used to recover samples that a penalty seek skipped over once the
+	// other replica's stream ends, which the underlying iterators cannot seek
+	// back to. See https://github.com/thanos-io/thanos/issues/9168.
+	rewindA, rewindB func() adjustableSeriesIterator
 }
 
 func newDedupSeriesIterator(a, b adjustableSeriesIterator) *dedupSeriesIterator {
+	return newRewindableSeriesIterator(a, b, nil, nil)
+}
+
+// newRewindableSeriesIterator builds a dedup iterator that, once one replica's
+// stream ends, can re-seek the surviving replica from a fresh iterator via
+// rewindA/rewindB, so the samples its stale penalty skipped are still returned.
+func newRewindableSeriesIterator(a, b adjustableSeriesIterator, rewindA, rewindB func() adjustableSeriesIterator) *dedupSeriesIterator {
 	return &dedupSeriesIterator{
 		a:        a,
 		b:        b,
+		rewindA:  rewindA,
+		rewindB:  rewindB,
 		lastT:    math.MinInt64,
 		lastIter: a,
 		useA:     true,
@@ -323,9 +363,45 @@ func (it *dedupSeriesIterator) Next() chunkenc.ValueType {
 	}
 
 	// Handle basic cases where one iterator is exhausted before the other.
+	//
+	// The penalty seeks above only serve to keep the interleaved sample
+	// frequency low while both replicas provide samples. A penalized seek can
+	// move an iterator past samples that fall inside its penalty window, and
+	// the underlying iterators cannot seek backwards, so the positions of
+	// exhausted iterators are re-derived from fresh iterators without the
+	// penalty: samples must not be dropped when a replica stops providing
+	// samples. See https://github.com/thanos-io/thanos/issues/9168.
+	if it.aval == chunkenc.ValNone {
+		if it.rewindA != nil {
+			it.a = it.rewindA()
+			if it.aval = it.a.Seek(it.lastT + 1); it.aval == chunkenc.ValNone {
+				// a has no samples past the last emitted one; it is exhausted for good.
+				it.rewindA = nil
+			}
+		}
+	}
+	if it.bval == chunkenc.ValNone {
+		if it.rewindB != nil {
+			it.b = it.rewindB()
+			if it.bval = it.b.Seek(it.lastT + 1); it.bval == chunkenc.ValNone {
+				it.rewindB = nil
+			}
+		}
+	}
 	if it.aval == chunkenc.ValNone {
 		it.useA = false
 		if it.bval != chunkenc.ValNone {
+			// The penalty seek above may also have skipped samples of the
+			// surviving replica: its penalty was only meaningful while the
+			// other replica still provided interleaved samples. This happens at
+			// most once, as the survivor is never penalized again afterwards.
+			if it.rewindB != nil {
+				it.b = it.rewindB()
+				it.rewindB = nil
+				if it.bval = it.b.Seek(it.lastT + 1); it.bval == chunkenc.ValNone {
+					return chunkenc.ValNone
+				}
+			}
 			it.lastT = it.b.AtT()
 			it.lastIter = it.b
 			it.penB = 0
@@ -334,6 +410,14 @@ func (it *dedupSeriesIterator) Next() chunkenc.ValueType {
 	}
 	if it.bval == chunkenc.ValNone {
 		it.useA = true
+		// Symmetric to the case above.
+		if it.rewindA != nil {
+			it.a = it.rewindA()
+			it.rewindA = nil
+			if it.aval = it.a.Seek(it.lastT + 1); it.aval == chunkenc.ValNone {
+				return chunkenc.ValNone
+			}
+		}
 		it.lastT = it.a.AtT()
 		it.lastIter = it.a
 		it.penA = 0
